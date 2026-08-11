@@ -22,6 +22,7 @@ import switchyard_client as swc
 _NOT_FOUND_HINT = (
     "no router detected.\n"
     "  · build a config:  /router init          (ultra=weak, opus=strong defaults)\n"
+    "  · migrate an old config:  /router migrate  (routes.yaml → routes.toml)\n"
     "  · start a router:  /router start\n"
     "  · connect + relaunch:  /router connect, then hermes --provider router -m router\n"
     "  · or set SWITCHYARD_URL for inspection without routing\n"
@@ -32,13 +33,14 @@ _HELP = """\
 /router                control panel (this overview)
 /router build [k=v]    interactive builder — pick strong/weak tiers from your connected models
 /router init [k=v]     non-interactive config with defaults
+/router migrate        convert an old routes.yaml to the native routes.toml
 /router start|stop     run/stop a local router with that config
 /router connect [url]  register the router as a hermes provider (shows in /model picker)
 /router disconnect     remove that provider entry again
 /router routes         list the configured routes
 /router use <route>    switch this session to a route (also: /model <route>)
 /router footer [m]     toggle footer style (row → bar → min → off), or set one
-/router usage          usage & routing decisions
+/router usage          usage totals + routing overhead
 /router telemetry      NeMo Relay telemetry: status, on, off  (also /telemetry)
 /router reset          reset the router's stats
 /router status         PASS/FAIL health checklist
@@ -47,7 +49,7 @@ _HELP = """\
 /router preset …       save/list/apply named tier configs
 /router uninstall      stop + disconnect + remove generated config
 /telemetry             relay telemetry: status · sessions · view <n> · on · off
-init keys: strong= weak= classifier= base_url= key_env= port= profile= strong_format= weak_format= min_confidence="""
+init keys: strong= weak= classifier= base_url= key_env= port= route_id= base_threshold= threshold_step= session_affinity= message_hash_fallback= context_window= max_retries= strong_format= weak_format="""
 
 
 def register(ctx):
@@ -115,11 +117,14 @@ def register(ctx):
         if state:
             flag = f"{g}running{r}" if state.get("running") else "stopped"
             lines.append(f"  managed   {flag}  {d}pid {state.get('pid')} · port {state.get('port')} · {state.get('config')}{r}")
+            if state.get("legacy"):
+                lines.append(f"  config    {d}running on the old routes.yaml — "
+                             f"/router migrate, then restart{r}")
         lines.append(f"  footer    {sw_settings.load_mode()}  {d}(/router footer to cycle){r}")
         if ref is not None:
             lines.append(f"  route     {getattr(ref, 'model', None) or '-'}")
         if root:
-            rts, default = swc.routes(root)
+            rts, default = swc.routes(root, types=sw_config.route_types())
             if rts:
                 names = " · ".join(
                     ("%s%s%s" % (b, rt["id"], r)) + (f" {d}(default){r}" if rt["id"] == default else "")
@@ -127,9 +132,10 @@ def register(ctx):
                 lines.append(f"  routes    {names}")
             st = swc.stats(root)
             if st:
+                cost = swc.total_cost(st)
                 lines.append(f"  session   {st.get('total_requests', 0)} req · "
-                             f"{swc.fmt_tokens((st.get('total_tokens') or {}).get('total'))} tok · "
-                             f"{swc.fmt_cost(swc.total_cost(st))}")
+                             f"{swc.fmt_tokens((st.get('total_tokens') or {}).get('total'))} tok"
+                             + (f" · {swc.fmt_cost(cost)}" if cost is not None else ""))
         lines.append(f"{d}{_HELP}{r}")
         return "\n".join(lines)
 
@@ -150,13 +156,18 @@ def register(ctx):
         check(root is not None, f"router reachable ({root or 'none found'})")
         if root:
             check(swc.health_ok(root), f"health ok at {root}/health")
-            check(swc.stats(root) is not None, "stats endpoint (/v1/routing/stats)")
-            check(swc.decisions(root) is not None,
-                  "decisions endpoint (/v1/routing/decisions — needs deterministic profile)",
+            check(swc.stats(root) is not None, "stats endpoint (/v1/stats)")
+            check(swc.metrics_text(root) is not None, "prometheus metrics (/metrics)",
                   optional=True)
         check(routed, "router model selected — UX active (green model name, footer)", optional=True)
         check(ref is not None and hasattr(ref, "_sw_switch_route"),
               "footer grafted into this session", optional=True)
+        ok_bin, ver = sw_config.switchyard_ok(sw_config.find_switchyard_bin())
+        check(ok_bin or sw_config.find_server_bin() is not None,
+              f"switchyard {ver or 'not found'} (need 0.2.0+ for native TOML)")
+        check(sw_config.CONFIG_PATH.exists(), f"native config at {sw_config.CONFIG_PATH}")
+        if sw_config.LEGACY_YAML_PATH.exists():
+            check(False, "old routes.yaml present — run /router migrate")
         if sw_config.CONFIG_PATH.exists():
             try:
                 for res in sw_config.preflight():
@@ -177,7 +188,7 @@ def register(ctx):
         root = _find_root()
         if root is None:
             return _NOT_FOUND_HINT
-        return swc.render_usage(root, swc.stats(root), swc.decisions(root))
+        return swc.render_usage(root, swc.stats(root))
 
     def _reset():
         root = _find_root()
@@ -191,7 +202,7 @@ def register(ctx):
         root = _find_root()
         if root is None:
             return _NOT_FOUND_HINT
-        rts, default = swc.routes(root)
+        rts, default = swc.routes(root, types=sw_config.route_types())
         if not rts:
             return f"no configured routes advertised at {root}/v1/models"
         ref = _cli_ref()
@@ -201,7 +212,7 @@ def register(ctx):
             mark = f"{g}▶{r}" if rt["id"] == current else " "
             suffix = f" {d}(default){r}" if rt["id"] == default else ""
             ctxw = swc.fmt_tokens(rt.get("context_window")) if rt.get("context_window") else "?"
-            lines.append(f"  {mark} {b}{rt['id']:<20}{r} {d}{rt['profile']:<14} ctx {ctxw}{r}{suffix}")
+            lines.append(f"  {mark} {b}{rt['id']:<20}{r} {d}{rt['type']:<14} ctx {ctxw}{r}{suffix}")
         lines.append(f"{d}switch with /router use <route> (or /model <route>){r}")
         return "\n".join(lines)
 
@@ -240,15 +251,19 @@ def register(ctx):
         if unknown:
             return ("unrecognized: " + " ".join(unknown)
                     + "\nknown keys: " + " ".join(sorted(sw_config.KNOWN_KEYS)) + " (key=value)")
-        path = sw_config.write_config(opts)
+        try:
+            path = sw_config.write_config(opts)
+        except sw_config.ConfigError as exc:
+            return f"not written — {exc}"
         _save_setting("router_port", int(opts["port"]))
+        route = opts["route_id"]
         return (
             f"{g}{b}✓ wrote {path}{r}\n"
-            f"  one model: {b}router{r} {d}— {opts['classifier'].rsplit('/', 1)[-1]} picks between"
+            f"  one model: {b}{route}{r} {d}— {opts['classifier'].rsplit('/', 1)[-1]} picks between"
             f" {opts['strong'].rsplit('/', 1)[-1]} (strong) and {opts['weak'].rsplit('/', 1)[-1]} (weak){r}\n"
-            f"  key: read from ${opts['key_env']} at router start (never stored)\n"
+            f"  key: read from ${opts['key_env']} at router start (only the variable NAME is written)\n"
             f"  next: {b}/router start{r} → {b}/router connect{r} → relaunch with"
-            f" {b}hermes --provider router -m router{r}"
+            f" {b}hermes --provider router -m {route}{r}"
         )
 
     def _connect(raw):
@@ -264,7 +279,8 @@ def register(ctx):
             return "no router url given and none detected — /router connect <url>"
         root = swc.detect(url)
         if root is None:
-            return f"{url} does not fingerprint as a router (is it up yet? ~15s to bind)"
+            return (f"{url} does not fingerprint as a router "
+                    f"(is it up yet? it binds in under a second — /router logs)")
         rts, _default = swc.routes(root)
         ids = [rt["id"] for rt in rts]
         ok, msg = sw_config.connect_provider(root + "/v1", ids)
@@ -285,21 +301,20 @@ def register(ctx):
     def _start(raw):
         settings = _load_settings()
         bin_path = sw_config.find_switchyard_bin(settings)
-        if not bin_path:
+        if not bin_path and not sw_config.find_server_bin(settings):
             return ("router executable not found — set it once with "
                     "/router bin <path> (or export SWITCHYARD_BIN)")
         cfg = Path(raw.strip()) if raw.strip() else sw_config.CONFIG_PATH
         if not cfg.exists():
-            return f"no config at {cfg} — run /router init first"
-        port, key_env = sw_config.DEFAULTS["port"], sw_config.DEFAULTS["key_env"]
-        try:
-            text = cfg.read_text()
-            import re
-            m = re.search(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", text)
-            if m:
-                key_env = m.group(1)
-        except Exception:
-            pass
+            if cfg == sw_config.CONFIG_PATH and sw_config.LEGACY_YAML_PATH.exists():
+                ok, msg = sw_config.migrate_legacy()
+                if not ok:
+                    return msg
+            else:
+                return f"no config at {cfg} — run /router init first"
+        keys = sw_config.config_key_envs(cfg)
+        key_env = keys[0] if keys else sw_config.DEFAULTS["key_env"]
+        port = sw_config.DEFAULTS["port"]
         stored_port = settings.get("router_port")
         if stored_port:
             port = str(stored_port)
@@ -356,6 +371,8 @@ def register(ctx):
             return fn(rest)
         if cmd == "init":
             return _init(rest)
+        if cmd == "migrate":
+            return sw_config.migrate_legacy()[1]
         if cmd == "connect":
             return _connect(rest)
         if cmd == "disconnect":
@@ -403,7 +420,7 @@ def register(ctx):
         "router",
         _handle_switchyard,
         description="Model-router control panel: routes, footer toggles, usage, config builder, start/stop",
-        args_hint="[build|init|start|stop|connect|routes|use|footer|usage|status|reset|bin]",
+        args_hint="[build|init|migrate|start|stop|connect|routes|use|footer|usage|status|reset|bin]",
     )
     ctx.register_command(
         "switchyard",
@@ -423,10 +440,10 @@ def register(ctx):
     # command registry, so plugin commands must extend it at load.
     try:
         from hermes_cli.commands import SUBCOMMANDS
-        _router_subs = ["build", "init", "start", "stop", "restart", "connect",
-                        "disconnect", "routes", "use", "footer", "usage", "reset",
-                        "status", "logs", "preset", "telemetry", "bin", "panel",
-                        "uninstall"]
+        _router_subs = ["build", "init", "migrate", "start", "stop", "restart",
+                        "connect", "disconnect", "routes", "use", "footer", "usage",
+                        "reset", "status", "logs", "preset", "telemetry", "bin",
+                        "panel", "uninstall"]
         SUBCOMMANDS["/router"] = _router_subs
         SUBCOMMANDS["/switchyard"] = _router_subs
         SUBCOMMANDS["/telemetry"] = ["status", "sessions", "view", "on", "off"]

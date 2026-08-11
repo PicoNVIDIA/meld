@@ -61,7 +61,8 @@ def _sw_ensure_init(self):
     self._sw_endpoint_root = None
     self._sw_url = None
     self._sw_snapshot = None
-    self._sw_decisions = None
+    self._sw_decision_counts = {}
+    self._sw_served = ""
     self._sw_footer_mode = sw_settings.load_mode()
     self._sw_menu = None
     self._sw_detect_cache = {}
@@ -107,7 +108,7 @@ def _sw_route_ids(self, root):
     now = time.monotonic()
     if cached_root == root and now - ts < 10.0:
         return ids
-    rts, default = swc.routes(root)
+    rts, default = swc.routes(root, types=None)   # ids only — no config read here
     ids = [rt["id"] for rt in rts]
     self._sw_routes_cache = (root, ids, now)
     self._sw_default_id = default or (ids[0] if ids else None)
@@ -125,7 +126,13 @@ def _sw_poll_loop(self):
                 active = str(getattr(self, "model", "") or "") in _sw_route_ids(self, root)
                 if active:
                     self._sw_snapshot = swc.stats(root)
-                    self._sw_decisions = swc.decisions(root)
+                    # No per-request decision feed in 0.2.0: diff the
+                    # Prometheus decision counter to learn what was served
+                    # last, and keep the previous answer when it hasn't moved.
+                    curr = swc.decision_counts(root)
+                    self._sw_served = swc.newest_served_model(
+                        self._sw_decision_counts, curr) or self._sw_served
+                    self._sw_decision_counts = curr
             if active != self._sw_active or active:
                 self._sw_active = active
                 try:
@@ -166,9 +173,11 @@ def _sw_transform_fragments(self, frags):
     elif mode == "min":
         st = self._sw_snapshot
         if st:
+            cost = swc.fmt_cost(swc.total_cost(st))
+            tail = cost or f"{swc.fmt_tokens((st.get('total_tokens') or {}).get('total'))} tok"
             frags += [
                 ("class:status-bar-dim", " │ "),
-                ("class:status-bar-nv", f"⏚ {swc.fmt_cost(swc.total_cost(st))}"),
+                ("class:status-bar-nv", f"⏚ {tail}"),
             ]
     return frags
 
@@ -183,15 +192,18 @@ def _sw_row_fragments(self):
             ]
         width = self._get_tui_terminal_width()
         reqs = st.get("total_requests", 0)
+        # The native server prices nothing, so the cost segment is simply
+        # absent rather than a permanent $0.00.
         cost = swc.fmt_cost(swc.total_cost(st))
         if width < 76:
-            return [
+            frags = [
                 ("class:status-bar-nv", " ⏚ router"),
                 ("class:status-bar-dim", " · "),
                 ("class:status-bar", f"{reqs} req"),
-                ("class:status-bar-dim", " · "),
-                ("class:status-bar-nv", cost),
             ]
+            if cost:
+                frags += [("class:status-bar-dim", " · "), ("class:status-bar-nv", cost)]
+            return frags
         sep = ("class:status-bar-dim", " │ ")
         tok = swc.fmt_tokens((st.get("total_tokens") or {}).get("total"))
         route = str(getattr(self, "model", "") or "").rsplit("/", 1)[-1][:26]
@@ -203,9 +215,9 @@ def _sw_row_fragments(self):
             ("class:status-bar", f"{reqs} req"),
             sep,
             ("class:status-bar", f"{tok} tok"),
-            sep,
-            ("class:status-bar-nv", cost),
         ]
+        if cost:
+            frags += [sep, ("class:status-bar-nv", cost)]
         tiers = swc.tier_counts(st)
         if tiers:
             tier_txt = " · ".join(f"{t} {n}" for t, n in sorted(tiers.items()))
@@ -219,20 +231,20 @@ def _sw_row_fragments(self):
 
 
 def _sw_served_model_short(self):
+    """The model the router picked most recently, per the decision counter."""
     try:
-        entry = swc.latest_decision(self._sw_decisions)
-        if entry:
-            return swc.short_model(entry.get("served_model"))[:26]
+        return swc.short_model(getattr(self, "_sw_served", ""))[:26]
     except Exception:
-        pass
-    return ""
+        return ""
 
 
 def _sw_inline_segment(self):
     st = self._sw_snapshot
     if not st:
         return ""
-    return f"⏚ {st.get('total_requests', 0)}req {swc.fmt_cost(swc.total_cost(st))}"
+    cost = swc.fmt_cost(swc.total_cost(st))
+    tail = cost or f"{swc.fmt_tokens((st.get('total_tokens') or {}).get('total'))}tok"
+    return f"⏚ {st.get('total_requests', 0)}req {tail}"
 
 
 def _sw_default_route(self):
@@ -314,9 +326,8 @@ def _sw_usage_section(self):
     if getattr(self, "_sw_active", False):
         try:
             st = swc.stats(self._sw_url)
-            dec = swc.decisions(self._sw_url)
             print()
-            print(swc.render_usage(self._sw_url, st, dec, heading="router", color=False))
+            print(swc.render_usage(self._sw_url, st, heading="router", color=False))
         except Exception:
             pass
     try:
@@ -488,8 +499,10 @@ def _sw_menu_rows(self):
         "▶ press Enter — one-shot" if not configured else "▶ finish setup — Enter")
     stale = bool(state and state.get("stale"))
     healthy = running and sw_config.is_healthy(port)
-    if running and not healthy:
-        router_val, router_hint = f"◌ starting… :{port}", "binding (~15s catalog fetch) — wait before chatting"
+    if running and state.get("legacy"):
+        router_val, router_hint = "● running on the old routes.yaml", "Enter migrates + restarts"
+    elif running and not healthy:
+        router_val, router_hint = f"◌ starting… :{port}", "binding — a second at most"
     elif running and stale:
         router_val, router_hint = f"● running :{port} — config changed", "Enter restarts to apply it"
     elif running:
@@ -661,7 +674,12 @@ def _sw_menu_activate(self, direction=0):
 
     if key == "router":
         state = sw_config.router_state()
-        if state and state.get("running") and state.get("stale"):
+        if state and state.get("running") and state.get("legacy"):
+            def _migrate_restart():
+                _ok, msg = sw_config.migrate_legacy()
+                return msg + "\n" + sw_config.restart_router()[1]
+            _sw_menu_run(self, "migrating config + restarting router…", _migrate_restart)
+        elif state and state.get("running") and state.get("stale"):
             _sw_menu_run(self, "restarting router with saved config…",
                          lambda: sw_config.restart_router()[1])
         elif state and state.get("running"):
@@ -669,11 +687,20 @@ def _sw_menu_activate(self, direction=0):
         else:
             def _start():
                 bin_path = sw_config.find_switchyard_bin()
-                if not bin_path:
+                server_bin = sw_config.find_server_bin()
+                if not bin_path and not server_bin:
                     return "switchyard bin not found — /switchyard bin <path>"
-                opts = sw_config.load_last_opts()
+                ok_bin, ver = sw_config.switchyard_ok(bin_path)
+                if not ok_bin and not server_bin:
+                    return sw_config.too_old_message(bin_path, ver)
+                opts = sw_config.read_config_opts()
                 if not sw_config.CONFIG_PATH.exists():
-                    sw_config.write_config(opts)
+                    migrated, msg = sw_config.migrate_legacy()
+                    if not migrated:
+                        try:
+                            sw_config.write_config(opts)
+                        except sw_config.ConfigError as exc:
+                            return f"config not written — {exc}"
                 keys = sw_config.config_key_envs(sw_config.CONFIG_PATH)
                 return sw_config.start_router(bin_path, sw_config.CONFIG_PATH,
                                               opts.get("port", "4100"),
@@ -719,7 +746,10 @@ def _sw_menu_activate(self, direction=0):
                     f"{tier}_key_env": pick["key_env"],
                 })
             sw_config.apply_classifier_followup(opts)
-            sw_config.write_config(opts)
+            try:
+                sw_config.write_config(opts)
+            except sw_config.ConfigError as exc:
+                return f"not saved — {exc}"
             ok, report = sw_config.preflight_report(sw_config.preflight())
             if self._sw_menu is not None:
                 self._sw_menu["pending"] = {}
@@ -842,19 +872,20 @@ def _sw_provider_endpoint(self, slug, user_provs=None, custom_provs=None):
 
 
 def _sw_infer_format(slug, base_url, model):
-    """Wire format for a tier target. Aggregators speak openai; native
-    anthropic endpoints (and claude models on custom gateways) speak anthropic."""
+    """Wire format for a tier target, in the native TOML's own names.
+    Aggregators speak openai_chat; native anthropic endpoints (and claude
+    models on custom gateways) speak anthropic_messages."""
     slug = (slug or "").lower()
     model = (model or "").lower()
     if slug in ("openrouter", "openai", "nvidia", "nous"):
-        return "openai"
+        return "openai_chat"
     if slug == "anthropic":
-        return "anthropic"
+        return "anthropic_messages"
     if "anthropic" in (base_url or "").lower():
-        return "anthropic"
+        return "anthropic_messages"
     if "claude" in model and slug not in ("openrouter",):
-        return "anthropic"
-    return "openai"
+        return "anthropic_messages"
+    return "openai_chat"
 
 
 _SW_DEFAULTS_SLUG = "switchyard-default-endpoint"
@@ -997,7 +1028,7 @@ def _sw_builder_capture(self, provider_data, chosen_model):
     if slug == _SW_DEFAULTS_SLUG:
         opts = b["opts"]
         base_url, key_env = opts.get("base_url"), opts.get("key_env")
-        fmt = "anthropic" if "claude" in chosen_model.lower() else "openai"
+        fmt = "anthropic_messages" if "claude" in chosen_model.lower() else "openai_chat"
         slug = "default endpoint"
     else:
         base_url, key_env = _sw_provider_endpoint(
@@ -1051,7 +1082,15 @@ def _sw_builder_finish(self):
         "key_env": opts.get("weak_key_env") or opts["key_env"],
         "base_url": opts.get("weak_base_url") or opts["base_url"]}
     sw_config.apply_classifier_followup(opts)
-    path = sw_config.write_config(opts)
+    try:
+        path = sw_config.write_config(opts)
+    except sw_config.ConfigError as exc:
+        print(f"  ✗ not written — {exc}")
+        try:
+            self._invalidate()
+        except Exception:
+            pass
+        return
     keys = ", ".join(f"${v}" for v in sorted({strong["key_env"], weak["key_env"]}))
     print(f"  ✓ wrote {path}")
     print(f"    strong: {strong['model']} ({strong['slug']}, {strong['format']})")
@@ -1066,7 +1105,7 @@ def _sw_builder_finish(self):
             print("  ⚠ fix the failing keys before /switchyard start — requests would 401 upstream")
     except Exception:
         pass
-    print("  next: /router start → /router connect → /model router")
+    print(f"  next: /router start → /router connect → /model {opts['route_id']}")
     try:
         self._invalidate()
     except Exception:
