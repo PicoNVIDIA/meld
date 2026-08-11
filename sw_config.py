@@ -10,6 +10,8 @@ written to disk.
 """
 from __future__ import annotations
 
+import copy
+import datetime
 import json
 import os
 import re
@@ -33,6 +35,9 @@ HOST_SCRIPT = Path(__file__).resolve().parent / "sw_host.py"
 # 0.1.x `switchyard serve --routing-profiles <yaml>` path is gone from meld.
 MIN_SWITCHYARD = (0, 2, 0)
 INSTALL_HINT = 'uv tool install --force --python 3.12 "nemo-switchyard[cli,server]>=0.2,<0.3"'
+# The telemetry library setup may install into the hermes venv — the same venv
+# Hermes runs from, so this must stay inside the minor Hermes ships against.
+_RELAY_PIN = "nemo-relay>=0.7.1,<0.8"
 
 DEFAULTS = {
     "strong": "aws/anthropic/bedrock-claude-opus-4-8",
@@ -68,6 +73,11 @@ KNOWN_KEYS = set(DEFAULTS)
 LEGACY_KEYS = {"profile", "timeout_secs", "min_confidence"}
 TIERS = ("strong", "weak", "classifier")
 FORMATS = ("openai_chat", "openai_responses", "anthropic_messages")
+# context_window is an Option<u32> on the server, which refuses a wider value.
+_U32_MAX = 4_294_967_295
+# The two route fields meld is allowed to leave out of the file entirely —
+# absent means "whatever the server defaults to", and "" is how opts spell it.
+_OPTIONAL_ROUTE_FIELDS = ("context_window", "tool_calling")
 
 
 class ConfigError(ValueError):
@@ -170,8 +180,80 @@ def _toml_num(f):
     return text if ("." in text or "e" in text) else text + ".0"
 
 
-def _toml_bool(v):
-    return "true" if str(v).strip().lower() in ("1", "true", "yes", "on") else "false"
+# The whole accepted vocabulary for the three boolean opts. Anything else is a
+# typo the user must hear about (validate_opts) rather than a silent false.
+_TRUE_WORDS = ("1", "true", "yes", "on")
+_FALSE_WORDS = ("0", "false", "no", "off")
+
+
+def _toml_bool(v, what="value"):
+    """A boolean opt as a real bool. An unrecognized value is a ConfigError
+    naming the key — coercing it to false would silently serve the opposite of
+    what the user typed (`session_affinity=yes-please` is not off)."""
+    text = str(v).strip().lower()
+    if text in _TRUE_WORDS:
+        return True
+    if text in _FALSE_WORDS:
+        return False
+    raise ConfigError(f"{what} must be one of {', '.join(_TRUE_WORDS + _FALSE_WORDS)} "
+                      f"(got {v!r})")
+
+
+def _toml_value(value):
+    """One TOML value. Only ever called on values tomllib itself produced (or
+    the Python scalars the merge puts back), so the type set is closed."""
+    if isinstance(value, bool):          # before int — bools are ints in Python
+        return "true" if value else "false"
+    if isinstance(value, str):
+        return _toml_str(value)
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        # TOML spells the non-finite floats bare; _toml_num would emit 'inf.0'.
+        if value != value:
+            return "nan"
+        if value in (float("inf"), float("-inf")):
+            return "inf" if value > 0 else "-inf"
+        return _toml_num(value)
+    if isinstance(value, dict):
+        inner = ", ".join(f"{_toml_key(k)} = {_toml_value(v)}" for k, v in value.items())
+        return "{ " + inner + " }" if inner else "{}"
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(_toml_value(v) for v in value) + "]"
+    if isinstance(value, (datetime.datetime, datetime.date, datetime.time)):
+        return value.isoformat()   # RFC 3339, which is what TOML dates are
+    raise ConfigError(f"cannot write {type(value).__name__} to TOML (value {value!r})")
+
+
+def _is_table(value):
+    return isinstance(value, dict)
+
+
+def _is_table_array(value):
+    return isinstance(value, list) and bool(value) and all(isinstance(v, dict) for v in value)
+
+
+def _toml_tables(doc, path=()):
+    """*doc* as TOML lines: this table's scalars first (TOML puts every key
+    under the header above it), then sub-tables and arrays of tables, all in
+    the order the document already had them."""
+    lines = [f"{_toml_key(k)} = {_toml_value(v)}" for k, v in doc.items()
+             if not (_is_table(v) or _is_table_array(v))]
+    for key, value in doc.items():
+        header = path + (str(key),)
+        dotted = ".".join(_toml_key(p) for p in header)
+        if _is_table(value):
+            body = _toml_tables(value, header)
+            # A table holding nothing but sub-tables needs no header of its own
+            # ([llm_clients] above [llm_clients.c1] is noise) — but an empty
+            # one does, or it would vanish from the file.
+            bare = bool(value) and all(_is_table(v) or _is_table_array(v)
+                                       for v in value.values())
+            lines += body if bare else ["", f"[{dotted}]"] + body
+        elif _is_table_array(value):
+            for item in value:
+                lines += ["", f"[[{dotted}]]"] + _toml_tables(item, header)
+    return lines
 
 
 # A tier that deliberately sends no auth header. Distinct from "" (which means
@@ -234,7 +316,11 @@ def validate_opts(opts):
     combination the server refuses outright (message_hash_fallback without
     session_affinity) is corrected rather than written out unstartable.
     """
-    if _toml_bool(opts.get("message_hash_fallback")) == "true":
+    # Vet both flags before the correction below, so a typo in either is
+    # reported instead of being overwritten (or read as off).
+    for flag in ("session_affinity", "message_hash_fallback"):
+        _toml_bool(opts.get(flag), flag)
+    if _toml_bool(opts.get("message_hash_fallback"), "message_hash_fallback"):
         opts["session_affinity"] = "true"
     threshold = _toml_float(opts.get("base_threshold"), 0.0, 1.0, "base_threshold")
     step = _toml_float(opts.get("threshold_step"), 0.0, 1.0, "threshold_step")
@@ -242,7 +328,9 @@ def validate_opts(opts):
         raise ConfigError("base_threshold + 2 × threshold_step must be at most 1")
     _toml_int(opts.get("max_retries"), 0, 10, "max_retries")
     if str(opts.get("context_window", "")).strip():
-        _toml_int(opts["context_window"], 1, None, "context_window")
+        _toml_int(opts["context_window"], 1, _U32_MAX, "context_window")
+    if str(opts.get("tool_calling", "")).strip():
+        _toml_bool(opts["tool_calling"], "tool_calling")
     if not str(opts.get("route_id", "")).strip():
         raise ConfigError("route_id must not be empty — it is the model name users pick")
     for tier in TIERS:
@@ -258,58 +346,227 @@ def validate_opts(opts):
     return opts
 
 
-def build_toml(opts):
-    """The native deployment for *opts* (schema_version 1).
-
-    Only the four top-level keys the server accepts are emitted — it parses
-    with deny_unknown_fields, so a stray meld key (port, profile, timeouts)
-    would be a hard startup failure. Port and host stay CLI-side; there is
-    nowhere in this file to put them.
+def _parse_config(path):
+    """(parsed document, error text). A file that is not there is neither —
+    both None — but one that exists and does not parse must never read as an
+    empty config: tomllib is all-or-nothing, so a single stray character would
+    otherwise leave every reader here (opts, route types, key envs, preflight)
+    quietly reporting a healthy nothing.
     """
-    validate_opts(opts)
+    path = Path(path)
+    try:
+        raw = path.read_text()
+    except FileNotFoundError:
+        return None, None
+    except OSError as exc:
+        return None, f"could not read {path}: {exc}"
+    try:
+        return tomllib.loads(raw), None
+    except tomllib.TOMLDecodeError as exc:
+        return None, f"{path} is not valid TOML: {exc}"
+
+
+def _route_key(data, opts):
+    """The name of the route table meld manages: the one *opts* names, else
+    the first llm_classifier route, else the first route of any kind (None
+    when the document has no routes at all).
+
+    read_config_opts and the merge below must agree on this, or a Save would
+    read one route and rewrite another.
+    """
+    routes = data.get("routes") or {}
+    key = opts.get("route_id") if opts.get("route_id") in routes else None
+    key = key or next((k for k, v in routes.items()
+                       if isinstance(v, dict) and v.get("type") == "llm_classifier"), None)
+    return key or next(iter(routes), None)
+
+
+def _free_name(stem, used):
+    """*stem*, or the first of stem-2, stem-3 … that nothing else claims."""
+    name, n = stem, 1
+    while name in used:
+        n += 1
+        name = f"{stem}-{n}"
+    return name
+
+
+def _strings(obj):
+    """Every string anywhere inside *obj* — a deliberately loose "is this name
+    still referenced?" test: over-keeping an entity is harmless, dropping one
+    another route points at is not."""
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        for value in obj.values():
+            yield from _strings(value)
+    elif isinstance(obj, (list, tuple)):
+        for value in obj:
+            yield from _strings(value)
+
+
+def _merge_toml(base, opts):
+    """*base* (a parsed routes.toml) with meld's own fields set from *opts*.
+
+    Only the keys meld models are touched. Everything else — extra keys on a
+    client, target or route (extra_headers, extra_body, prompt,
+    recent_turn_window …), extra routes, whole extra tables — is carried
+    through exactly as parsed, because a Save must never delete a native field
+    this plugin happens to have no UI for.
+    """
+    doc = copy.deepcopy(base)
     clients, by_tier = _clients(opts)
     targets, emit = _targets(opts, by_tier)
     retries = _toml_int(opts["max_retries"], 0, 10, "max_retries")
+
+    old_clients = doc.get("llm_clients") if isinstance(doc.get("llm_clients"), dict) else {}
+    old_targets = doc.get("targets") if isinstance(doc.get("targets"), dict) else {}
+    old_routes = doc.get("routes") if isinstance(doc.get("routes"), dict) else {}
+    key = _route_key(doc, opts) or opts["route_id"]
+    old_route = old_routes.get(key) if isinstance(old_routes.get(key), dict) else {}
+
+    # What the served config currently ties to each tier. Reusing those names
+    # is what keeps a hand-written [llm_clients.nv] — and its extra_headers —
+    # attached to the tier the user just edited.
+    old_target_of, old_client_of = {}, {}
+    for tier in TIERS:
+        name = old_route.get(f"{tier}_target")
+        old_target_of[tier] = name if name in old_targets else None
+        client = (old_targets.get(name) or {}).get("llm_client")
+        old_client_of[tier] = client if client in old_clients else None
+    # the one max_retries read_config_opts surfaces (the strong tier's client)
+    old_retries = (old_clients.get(old_client_of["strong"]) or {}).get("max_retries")
+
+    client_names, taken = {}, set()
+    for gen, triple in clients.items():
+        tier = next(t for t in TIERS if by_tier[t] == gen)
+        name = old_client_of[tier]
+        if not name or name in taken:
+            name = next((n for n, c in old_clients.items() if n not in taken
+                         and (c.get("format") or "", c.get("base_url") or "",
+                              c.get("api_key_env") or "") == triple), None)
+        if not name or name in taken:
+            name = _free_name(gen, set(old_clients) | taken)
+        taken.add(name)
+        client_names[gen] = name
+
+    target_names, taken = {}, set()
+    for gen, _model, _client in emit:
+        name = old_target_of[gen]
+        if not name or name in taken:
+            name = _free_name(gen, set(old_targets) | taken)
+        taken.add(name)
+        target_names[gen] = name
+
+    new_clients = {}
+    for gen, (fmt, base_url, key_env) in clients.items():
+        entry = dict(old_clients.get(client_names[gen]) or {})
+        entry["format"], entry["base_url"] = fmt, base_url
+        if key_env:
+            entry["api_key_env"] = key_env
+        else:
+            entry.pop("api_key_env", None)   # NO_KEY: send no auth header
+        # meld models ONE max_retries and reads it back off the strong tier,
+        # so it only rewrites the value it actually showed the user; a
+        # hand-set per-client count stays where it is.
+        if entry.get("max_retries", old_retries) == old_retries:
+            entry["max_retries"] = retries
+        new_clients[client_names[gen]] = entry
+
+    new_targets = {}
+    for gen, model, client_gen in emit:
+        entry = dict(old_targets.get(target_names[gen]) or {})
+        entry["id"], entry["llm_client"] = model, client_names[client_gen]
+        new_targets[target_names[gen]] = entry
+
+    route = dict(old_route)
+    route["id"] = opts["route_id"]
+    route["type"] = "llm_classifier"
+    if not old_route:
+        # Explicit on a route meld creates, because the server's default flips
+        # on an escalation table. Never added to one that left it out: that
+        # route's default is the user's to keep.
+        route["mode"] = "capability"
+    for tier in ("classifier", "strong", "weak"):
+        route[f"{tier}_target"] = target_names[targets[tier]]
+    route["base_threshold"] = _toml_float(opts["base_threshold"])
+    route["threshold_step"] = _toml_float(opts["threshold_step"])
+    route["session_affinity"] = _toml_bool(opts["session_affinity"], "session_affinity")
+    route["message_hash_fallback"] = _toml_bool(opts["message_hash_fallback"],
+                                                "message_hash_fallback")
+    if str(opts.get("context_window", "")).strip():
+        route["context_window"] = _toml_int(opts["context_window"], 1, _U32_MAX,
+                                            "context_window")
+    else:
+        route.pop("context_window", None)
+    if str(opts.get("tool_calling", "")).strip():
+        route["tool_calling"] = _toml_bool(opts["tool_calling"], "tool_calling")
+    else:
+        route.pop("tool_calling", None)
+
+    # An entity this route used to point at and no longer does is meld's to
+    # drop — unless something else still names it (a second route sharing a
+    # target, a target sharing a client). Leaving an orphan client behind
+    # would be worse than untidy: the server demands every api_key_env it
+    # finds, so a stale one blocks startup.
+    still_named = set(_strings({k: v for k, v in old_routes.items() if k != key}))
+    merged_targets = {n: t for n, t in old_targets.items()
+                      if n in new_targets or n in still_named
+                      or n not in set(old_target_of.values())}
+    merged_targets.update(new_targets)
+    still_named = set(_strings(merged_targets))
+    merged_clients = {n: c for n, c in old_clients.items()
+                      if n in new_clients or n in still_named
+                      or n not in set(old_client_of.values())}
+    merged_clients.update(new_clients)
+
+    doc.setdefault("schema_version", 1)   # keep a newer file's own version
+    doc["llm_clients"], doc["targets"] = merged_clients, merged_targets
+    # A renamed route_id renames its table too, in place — it cannot collide,
+    # since _route_key returns the table already named route_id when one is.
+    doc["routes"] = {(opts["route_id"] if k == key else k): (route if k == key else v)
+                     for k, v in old_routes.items()}
+    doc["routes"].setdefault(opts["route_id"], route)
+    return doc
+
+
+def build_toml(opts, base=None):
+    """The native deployment for *opts* (schema_version 1).
+
+    *base* is the parsed document already on disk, if any: meld's fields are
+    merged into it and the rest is re-emitted untouched. Without one this
+    writes the from-scratch deployment — only the four top-level keys the
+    server accepts, since it parses with deny_unknown_fields and a stray meld
+    key (port, profile, timeouts) would be a hard startup failure. Port and
+    host stay CLI-side; there is nowhere in this file to put them.
+
+    Comments and layout are meld's, not the file's: a rewrite normalizes them.
+    Every key and value survives; only the three header comments come back.
+    """
+    validate_opts(opts)
+    doc = _merge_toml(base if base is not None else {}, opts)
     lines = [
         "# router config — generated by /router init|build. Edit with /router build.",
         f"# strong = {opts['strong']}   weak = {opts['weak']}   classifier = {opts['classifier']}",
         "# API keys are referenced by environment-variable NAME only; no key material is stored here.",
-        "schema_version = 1",
     ]
-    for name, (fmt, base_url, key_env) in clients.items():
-        lines += ["", f"[llm_clients.{_toml_key(name)}]",
-                  f"format = {_toml_str(fmt)}",
-                  f"base_url = {_toml_str(base_url)}"]
-        if key_env:
-            lines.append(f"api_key_env = {_toml_str(key_env)}")
-        lines.append(f"max_retries = {retries}")
-    for name, model, client in emit:
-        lines += ["", f"[targets.{_toml_key(name)}]",
-                  f"id = {_toml_str(model)}",
-                  f"llm_client = {_toml_str(client)}"]
-    lines += ["", f"[routes.{_toml_key(opts['route_id'])}]",
-              f"id = {_toml_str(opts['route_id'])}",
-              'type = "llm_classifier"',
-              'mode = "capability"',   # explicit: the default flips on an escalation table
-              f"classifier_target = {_toml_str(targets['classifier'])}",
-              f"strong_target = {_toml_str(targets['strong'])}",
-              f"weak_target = {_toml_str(targets['weak'])}",
-              f"base_threshold = {_toml_num(_toml_float(opts['base_threshold']))}",
-              f"threshold_step = {_toml_num(_toml_float(opts['threshold_step']))}",
-              f"session_affinity = {_toml_bool(opts['session_affinity'])}",
-              f"message_hash_fallback = {_toml_bool(opts['message_hash_fallback'])}"]
-    if str(opts.get("context_window", "")).strip():
-        lines.append(f"context_window = {_toml_int(opts['context_window'])}")
-    if str(opts.get("tool_calling", "")).strip():
-        lines.append(f"tool_calling = {_toml_bool(opts['tool_calling'])}")
-    return "\n".join(lines) + "\n"
+    return "\n".join(lines + _toml_tables(doc)) + "\n"
 
 
 def write_config(opts, path=None):
     """Write the native config. Raises ConfigError instead of writing a file
-    the router could not start on."""
+    the router could not start on — or one that would lose the user's own
+    fields.
+
+    An existing config is merged into, never regenerated from scratch. One
+    that does not parse is left strictly alone: meld cannot see what is in it,
+    so overwriting it would throw away hand edits it never read.
+    """
     path = Path(path) if path else CONFIG_PATH
-    text = build_toml(opts)
+    base, err = _parse_config(path)
+    if err:
+        raise ConfigError(f"{err} — nothing was written. Fix the syntax, or move the "
+                          f"file aside and re-run to get a fresh config")
+    text = build_toml(opts, base)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text)
     _save_last_opts(opts)
@@ -380,18 +637,21 @@ def read_config_opts(path=None):
     single-tier edits, and preset save must base on this rather than
     last_opts — a hand edit, preset apply, or restored backup otherwise
     shows (and a one-tier Save silently rewrites) tiers the router isn't
-    actually serving."""
+    actually serving.
+
+    A config that exists but does not parse sets opts['_parse_error'] and
+    leaves the rest at cached values: callers must check it before believing
+    (or rewriting) anything here. It is not a KNOWN_KEY, so it never reaches
+    settings.json or the file."""
     opts = load_last_opts()
     path = Path(path) if path else CONFIG_PATH
-    try:
-        data = tomllib.loads(path.read_text())
-    except Exception:
+    data, err = _parse_config(path)
+    if data is None:
+        if err:
+            opts["_parse_error"] = err
         return opts
     routes = data.get("routes") or {}
-    key = opts.get("route_id") if opts.get("route_id") in routes else None
-    key = key or next((k for k, v in routes.items()
-                       if (v or {}).get("type") == "llm_classifier"), None)
-    key = key or next(iter(routes), None)
+    key = _route_key(data, opts)
     route = (routes.get(key) or {}) if key else {}
     if key:
         opts["route_id"] = route.get("id") or key
@@ -400,6 +660,11 @@ def read_config_opts(path=None):
         if field in route:
             value = route[field]
             opts[field] = str(value).lower() if isinstance(value, bool) else str(value)
+        elif key and field in _OPTIONAL_ROUTE_FIELDS:
+            # Absent means "server default". "" carries that through a Save;
+            # falling back to the meld default would inject a context_window
+            # (or tool_calling) the served config never had.
+            opts[field] = ""
 
     targets, clients = data.get("targets") or {}, data.get("llm_clients") or {}
     endpoints = {}
@@ -440,9 +705,8 @@ def route_types(config_path=None):
     only source for it.
     """
     path = Path(config_path) if config_path else CONFIG_PATH
-    try:
-        data = tomllib.loads(path.read_text())
-    except Exception:
+    data, _err = _parse_config(path)
+    if data is None:
         return {}
     out = {}
     for name, route in (data.get("routes") or {}).items():
@@ -506,10 +770,13 @@ def migrate_legacy(config_path=None, legacy_path=None):
     kept = legacy.with_name(f"{legacy.name}.migrated-{int(time.time())}")
     try:
         legacy.rename(kept)
-    except Exception:
-        pass
+        aside = f"the old file is kept as {kept.name}"
+    except Exception as exc:
+        # Say so: the caller (and /router status) treats a leftover routes.yaml
+        # as "still needs migrating", and it will keep saying that.
+        aside = f"could not rename {legacy.name} aside ({exc}) — it is still there"
     return True, (f"migrated routes.yaml → routes.toml (strong={_short(opts['strong'])}, "
-                  f"weak={_short(opts['weak'])}); the old file is kept as {kept.name}")
+                  f"weak={_short(opts['weak'])}); {aside}")
 
 
 # ---------------------------------------------------------------------------
@@ -532,10 +799,9 @@ def preflight(config_path=None):
     import switchyard_client as swc
 
     path = Path(config_path) if config_path else CONFIG_PATH
-    try:
-        data = tomllib.loads(path.read_text())
-    except Exception:
-        return []
+    data, _err = _parse_config(path)
+    if data is None:
+        return []   # preflight_report re-reads the path to explain an empty list
     clients = data.get("llm_clients") or {}
     tiers = sorted({(t.get("id"), c.get("base_url"), c.get("api_key_env") or "", c.get("format"))
                     for t in (data.get("targets") or {}).values()
@@ -559,9 +825,24 @@ def preflight(config_path=None):
     return results
 
 
-def preflight_report(results):
-    """PASS/FAIL lines for preflight() output; returns (all_ok, text)."""
+def preflight_report(results, config_path=None):
+    """PASS/FAIL lines for preflight() output; returns (all_ok, text).
+
+    An empty list from a config file that EXISTS is a failure, not a pass:
+    preflight() cannot tell "no targets" from "this file does not parse", and
+    reporting green on a config the router would refuse to load is the worst
+    of the two answers. Pass the same path preflight() was given.
+    """
     if not results:
+        path = Path(config_path) if config_path else CONFIG_PATH
+        _data, err = _parse_config(path)
+        if err:
+            return False, (f"FAIL  {err}\n"
+                           f"      preflight checked nothing — fix the config "
+                           f"(or /router build to rewrite it)")
+        if path.exists():
+            return False, (f"FAIL  {path} defines no upstream targets — "
+                           f"/router build writes a complete config")
         return True, "no upstream targets found in config"
     lines, ok = [], True
     for r in results:
@@ -1229,8 +1510,11 @@ def setup(progress=None):
             py = _hermes_python()
             if py:
                 log("⏳ installing telemetry library (nemo-relay) into the hermes venv…")
+                # Pinned to the minor Hermes itself supports: this installs
+                # into the SHARED hermes venv, so a wider range lets a routine
+                # setup drag Hermes's own relay past what it was tested on.
                 res = subprocess.run(
-                    [py, "-m", "pip", "install", "--quiet", "nemo-relay>=0.7,<1.0"],
+                    [py, "-m", "pip", "install", "--quiet", _RELAY_PIN],
                     capture_output=True, text=True, timeout=300)
                 lib_ok, ver = sw_telemetry.relay_lib()
                 if lib_ok:
@@ -1247,6 +1531,10 @@ def setup(progress=None):
 
     if CONFIG_PATH.exists():
         opts = read_config_opts()
+        if opts.get("_parse_error"):
+            log("✗ " + opts["_parse_error"])
+            log("  fix the syntax, or move the file aside and re-run setup for a fresh config")
+            return False, lines
         log("✓ config exists — keeping it")
     else:
         opts = dict(DEFAULTS)
@@ -1327,7 +1615,10 @@ def preset_save(name):
     if not isinstance(data, dict):
         data = {}
     presets = data.setdefault("presets", {})
-    presets[name] = read_config_opts()
+    opts = read_config_opts()
+    if opts.get("_parse_error"):
+        return False, f"nothing saved — {opts['_parse_error']}"
+    presets[name] = opts
     _settings_path().write_text(json.dumps(data, indent=2))
     return True, f"preset '{name}' saved (from the current config)"
 
@@ -1428,7 +1719,7 @@ def _cli(argv):
 
     if cmd == "preflight":
         cfg = rest[0] if rest else None
-        ok, report = preflight_report(preflight(cfg))
+        ok, report = preflight_report(preflight(cfg), cfg)
         return (0 if ok else 1), report
 
     if cmd == "setup":

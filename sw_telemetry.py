@@ -66,13 +66,51 @@ def plugin_enabled():
     return any(k in enabled for k in _PLUGIN_KEYS)
 
 
+def _is_runtime(obj, init_failed=None):
+    """Duck-type the plugin's runtime by the two attributes we actually read.
+
+    Matching on type(obj).__name__ was brittle: the class is private and
+    Hermes has already moved it once. Attribute presence is the real
+    contract. This also correctly rejects agent.relay_runtime's RelayRuntime
+    *host*, which keeps its sessions private and carries no .settings.
+    """
+    if obj is None or obj is init_failed:
+        return False
+    return hasattr(obj, "sessions") and hasattr(obj, "settings")
+
+
 def runtime():
-    """The nemo_relay plugin's live _Runtime in this process, or None."""
+    """The nemo_relay plugin's live runtime in this process, or None.
+
+    Hermes has shipped two shapes and we must read both: a module-level
+    _RUNTIME (0.17.x, installed today), and a per-profile _RUNTIMES dict with
+    the host split out into agent.relay_runtime (hermes-agent main). A miss
+    here is silent — /telemetry would report 'enabled (restart pending)'
+    forever while exports were in fact running — so probe every shape.
+    """
+    # newest first: an accessor, if one is ever exposed for the plugin runtime.
+    # create=False keeps this a read-only probe — this module never starts
+    # anything by itself, and the _is_runtime gate drops non-plugin objects.
+    accessor = getattr(sys.modules.get("agent.relay_runtime"), "get_runtime", None)
+    if accessor is not None:
+        try:
+            rt = accessor(create=False)
+        except Exception:
+            rt = None
+        if _is_runtime(rt):
+            return rt
     for name, mod in list(sys.modules.items()):
-        if "nemo_relay" in name and hasattr(mod, "_RUNTIME"):
-            rt = getattr(mod, "_RUNTIME")
-            if rt is not None and type(rt).__name__ == "_Runtime":
-                return rt
+        if "nemo_relay" not in name:
+            continue
+        init_failed = getattr(mod, "_INIT_FAILED", None)
+        runtimes = getattr(mod, "_RUNTIMES", None)
+        if isinstance(runtimes, dict):
+            for rt in list(runtimes.values()):
+                if _is_runtime(rt, init_failed):
+                    return rt
+        rt = getattr(mod, "_RUNTIME", None)
+        if _is_runtime(rt, init_failed):
+            return rt
     return None
 
 

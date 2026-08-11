@@ -64,13 +64,54 @@ else
   info "no router config yet — /router → Quick setup"
 fi
 
-if sy=$(command -v switchyard) && v=$("$sy" --version 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1); then
+# Resolve the binary meld itself would run, not just the PATH one: mirrors
+# sw_config.find_switchyard_bin() — settings['switchyard_bin'] > $SWITCHYARD_BIN
+# > PATH > the hermes venv, first candidate that exists wins. Looking only at
+# PATH made doctor keep failing after the user followed doctor's own remedy
+# (/router bin <path>, or SWITCHYARD_BIN) while an older switchyard sat on PATH.
+# The settings.json consulted is the one next to the sw_config.py in play: the
+# installed plugin's if there is one (that is the copy hermes imports),
+# otherwise this script's own checkout.
+self_dir="$(cd -- "$(dirname -- "$0")/.." 2>/dev/null && pwd)"
+settings_file=""
+for d in "$plugin_dir" "$self_dir"; do
+  if [ -n "$d" ] && [ -f "$d/sw_config.py" ] && [ -f "$d/settings.json" ]; then
+    settings_file="$d/settings.json"; break
+  fi
+done
+
+settings_bin() {
+  [ -n "$settings_file" ] || return 0
+  local py="" cand
+  for cand in "$HERMES_HOME/hermes-agent/venv/bin/python3" "$(command -v python3 2>/dev/null)"; do
+    if [ -x "$cand" ]; then py="$cand"; break; fi
+  done
+  if [ -n "$py" ]; then
+    "$py" -c 'import json,sys
+try: print(json.load(open(sys.argv[1])).get("switchyard_bin") or "")
+except Exception: print("")' "$settings_file" 2>/dev/null
+  else
+    sed -n 's/.*"switchyard_bin"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$settings_file" | head -1
+  fi
+}
+
+sy=""
+for cand in "$(settings_bin)" "${SWITCHYARD_BIN:-}" "$(command -v switchyard 2>/dev/null)" \
+            "$HERMES_HOME/hermes-agent/venv/bin/switchyard"; do
+  if [ -n "$cand" ] && [ -e "$cand" ]; then sy="$cand"; break; fi
+done
+
+if [ -n "$sy" ]; then
+  # No `v=$(...)` guard here: the pipeline exits 0 through head even when grep
+  # matches nothing, so an empty $v has to be failed explicitly.
+  v=$("$sy" --version 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
   case "$v" in
+    "") failf "switchyard at $sy reported no version — \`$sy --version\` must print 0.2.0+";;
     0.0.*|0.1.*) failf "switchyard $v at $sy is too old — need 0.2.0+ (native TOML)";;
     *) pass "switchyard $v ($sy)";;
   esac
 else
-  info "switchyard not on PATH — /router bin <path> or export SWITCHYARD_BIN"
+  info "switchyard not found (settings.json, \$SWITCHYARD_BIN, PATH, hermes venv) — /router bin <path> or export SWITCHYARD_BIN"
 fi
 
 if command -v switchyard-server >/dev/null 2>&1; then
