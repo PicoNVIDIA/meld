@@ -13,6 +13,17 @@ a catalog model or switch providers and the TUI is completely stock again.
 
 ## Quick start
 
+### Requirements
+
+Switchyard **0.2.0 or newer**, installed in its own Python 3.12+ environment:
+
+```bash
+uv tool install --python 3.12 "nemo-switchyard[cli,server]"
+```
+
+It cannot be installed into the Hermes venv, which is Python 3.11. meld finds
+it on `PATH`, via `$SWITCHYARD_BIN`, or via `/router bin <path>`.
+
 ```bash
 hermes skills install PicoNVIDIA/meld/nemo-switchyard --category mlops   # the self-setup skill
 # then tell your agent: "set up the switchyard integration"
@@ -61,6 +72,7 @@ a handful in a few keystrokes.
 /router                interactive panel (text version: /router panel)
 /router build [k=v]    interactive tier picker over your connected models
 /router init [k=v]     non-interactive config (strong= weak= classifier= base_url= key_env= port= …)
+/router migrate        convert a pre-1.0 routes.yaml to the native routes.toml
 /router start|stop     manage a local router process
 /router connect [url]  add the provider entry (marker-bounded; disconnect removes it)
 /router routes|use     list routes / switch this session
@@ -79,21 +91,25 @@ Any agent that can run shell commands can perform the setup — point it at
 Switch live with `/router footer` — no argument cycles the styles (persisted; `row` is default):
 
 ```
-row  ⏚ router │ llm-classifier │ 42 req │ 128.4K tok │ $0.43 │ fast 30 · smart 12 │ → kimi-k2.6
-     ⚕ llm-classifier │ 17.9K/272K │ [█░░░░░░░░░] 7% │ 5h 23m │ ⏲ 6s │ ✓ 5h 23m
+row  ⏚ router │ 42 req │ 128.4K tok │ weak 30 · strong 12 │ → kimi-k2.6
+     ⚕ router │ 17.9K/272K │ [█░░░░░░░░░] 7% │ 5h 23m │ ⏲ 6s │ ✓ 5h 23m
 
-bar  ⚕ llm-classifier→kimi-k2.6 │ 17.9K/272K │ [█░░░░░░░░░] 7% │ ⏚ 42req $0.43 │ ⏲ 6s │ ✓ 5h 23m
+bar  ⚕ router→kimi-k2.6 │ 17.9K/272K │ [█░░░░░░░░░] 7% │ ⏚ 42req 128.4Ktok │ ⏲ 6s │ ✓ 5h 23m
 
-min  ⚕ llm-classifier │ 17.9K/272K │ [█░░░░░░░░░] 7% │ 5h 23m │ ⏲ 6s │ ✓ 5h 23m │ ⏚ $0.43
+min  ⚕ router │ 17.9K/272K │ [█░░░░░░░░░] 7% │ 5h 23m │ ⏲ 6s │ ✓ 5h 23m │ ⏚ 128.4K tok
 ```
+
+Switchyard 0.2.0 reports no cost; the cost segment appears only when the
+router provides one.
 
 ## What's in the box
 
 | Path | Purpose |
 |---|---|
 | `plugin.yaml`, `__init__.py` | Hermes plugin: `/router` hub + aliases, bundled skill, footer graft |
-| `switchyard_client.py` | stdlib client: fingerprinting, stats/decisions, shared renderer |
+| `switchyard_client.py` | stdlib client: fingerprinting, stats + prometheus metrics, shared renderer |
 | `sw_config.py` | config builder + router lifecycle (also a shell CLI for agents) |
+| `sw_host.py` | detached host for the native TOML deployment (`switchyard_rust.server.Server`) |
 | `nvhermes_cli.py` | the TUI: footer, panel, pickers, grafted onto HermesCLI at load |
 | `scripts/doctor.sh` | PASS/FAIL install & router checks (exit 0 = healthy) |
 | `nemo-switchyard/SKILL.md` | self-setup skill: agents follow it to install and verify |
@@ -108,8 +124,10 @@ hermes skills update       # pull the latest skill
 
 Notes: everything lives in plain `hermes` — the plugin grafts the UI onto
 the CLI at load, and it stays dormant unless your `/model` is a router
-route. Router stats are in-memory — they reset with the router. Streaming
-responses carry no token usage.
+route. Router stats are in-memory — they reset with the router — and
+per-request routing decisions are no longer exposed over HTTP by Switchyard
+0.2.0; the footer's served-model badge is derived from the Prometheus
+decision counter. Streaming responses carry no token usage.
 
 # Changelog
 
@@ -124,3 +142,4 @@ responses carry no token usage.
 - 0.7.0 — de-brand pass: generic "Router" UI (panel, footer, hint), /router as primary command (/switchyard, /nvusage, /nvfooter aliases), default route/provider renamed to `router`
 - 0.8.0 — audit sweep: render-path and panel I/O caching, deny-list-aware enablement everywhere, classifier follow-up on panel save, Save now applies (preflight-gated restart), parallel+cached builder probes, width-correct panel borders; new: /router uninstall · logs · preset, /telemetry view (ATIF trajectory summary), telemetry event breakdown + /usage telemetry section, doctor telemetry checks
 - 0.9.0 — simplification + fresh-system install: legacy nvhermes wrapper removed (files, subclass, launcher; the graft is the only path), /nvusage and /nvfooter retired, setup auto-installs the router package (nemo-switchyard[server]) into the hermes venv when missing (Linux wheels; macOS gets exact instructions)
+- 1.0.0 — native Switchyard 0.2.0: config is now TOML (`~/.hermes/switchyard/routes.toml`, auto-migrated from routes.yaml), the router is hosted through the native server instead of the deprecated `switchyard serve` path, stats read /v1/stats, per-decision polling replaced by the Prometheus decision counter, cost is omitted rather than shown as $0.00, health wait 75s → 10s

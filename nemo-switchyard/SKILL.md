@@ -1,7 +1,7 @@
 ---
 name: nemo-switchyard
 description: "Set up and use the model-router integration for Hermes Agent: one-Enter Quick setup, live routing footer, /router panel, /telemetry (opt-in NeMo Relay exports)."
-version: 0.9.0
+version: 1.0.0
 author: PicoNVIDIA
 license: MIT
 platforms: [linux, macos]
@@ -17,15 +17,14 @@ router/proxy: Hermes points its OpenAI-compatible `base_url` at it, and
 Switchyard routes each request to a model tier. This integration makes that
 routing visible inside Hermes:
 
-- a live **footer** (three styles) with request/token/cost totals and the
-  last served model, with the model name in NVIDIA green while routed
+- a live **footer** (three styles) with request/token totals and the last
+  served model, with the model name in NVIDIA green while routed
 - the **/router hub** — control panel, config builder (`init`), local
   router lifecycle (`start`/`stop`), provider registration (`connect`), route
   listing/switching (`routes`/`use`), footer toggles, usage, health checks
 - **/model integration** — with the provider connected, routes appear in the
   native /model picker and `/model <route>` switches in place
-- **/nvusage** and **/nvfooter** remain as aliases
-- a **switchyard section appended to the native /usage** (under `nvhermes`)
+- a **switchyard section appended to the native /usage**
 
 ## When to use
 
@@ -41,11 +40,18 @@ routing visible inside Hermes:
 You do the whole setup; the user answers a few questions. All steps are
 idempotent — re-running them is safe. `HERMES_HOME` defaults to `~/.hermes`;
 respect it if set. `<plugin-dir>` below means the installed plugin directory
-(glob `$HERMES_HOME/plugins/*/nvhermes_main.py` or check
+(glob `$HERMES_HOME/plugins/*/sw_config.py` or check
 `hermes plugins list`). Never ask the user to paste an API key into chat —
 keys stay in environment variables.
 
 **Phase 1 — install (no questions needed):**
+
+0. Switchyard 0.2.0+ must be installed and on PATH — it is what serves the
+   native TOML config. Check with `switchyard --version`. If it is missing or
+   older than 0.2.0, tell the user to run
+   `uv tool install --python 3.12 "nemo-switchyard[cli,server]"` and stop —
+   do not install it into the Hermes venv (that venv is Python 3.11; the
+   package needs 3.12+).
 
 1. Install and enable the plugin:
 
@@ -68,7 +74,10 @@ use defaults" is a valid answer):
   and skip to phase 4.
 - Which model should be the **strong** tier and which the **weak** tier?
   Defaults: strong `aws/anthropic/bedrock-claude-opus-4-8` (format
-  `anthropic`), weak `nvidia/nvidia/nemotron-3-ultra` (format `openai`).
+  `anthropic_messages`), weak `nvidia/nvidia/nemotron-3-ultra` (format
+  `openai_chat`).
+- How confident must the classifier be to pick the strong tier?
+  `base_threshold`, 0–1, default `0.5`.
 - Which inference endpoint and which **environment variable** holds its API
   key? Defaults: `https://inference-api.nvidia.com/v1` and `NVIDIA_API_KEY`.
   You never need to see or handle the key: `sw_config.py start` checks
@@ -91,10 +100,14 @@ use defaults" is a valid answer):
 idempotent; streams PASS/FAIL progress and exits non-zero on failure):
 
 ```
+python3 <plugin-dir>/sw_config.py migrate      # only if a pre-1.0 config exists
 python3 <plugin-dir>/sw_config.py init strong=<model> weak=<model> \
     base_url=<endpoint> key_env=<VAR> port=<port>   # only if the user customized anything
 python3 <plugin-dir>/sw_config.py setup
 ```
+
+`migrate` converts an old `routes.yaml` to `routes.toml` and keeps the
+original as `routes.yaml.migrated-<ts>`; `setup` does this automatically.
 
 With defaults, `setup` alone is enough — it writes the default config when
 none exists, and installs the NeMo Relay telemetry library so it is ready
@@ -138,17 +151,18 @@ as you type (Backspace edits the search).
 ```
 
 Then relaunch routed: `hermes --provider router -m router` (or pick
-`switchyard` once in `/model` — Hermes persists it) — one model named
-**switchyard**; the router picks the tier per request. To pin a specific
-upstream model, select it from the catalog in `/model` (every upstream
-model is exposed as a passthrough route). `/router disconnect`
+`router` once in `/model` — Hermes persists it) — one model named
+**router**; the router picks the tier per request. To pin a specific
+upstream model, select it from the catalog in `/model`. `/router disconnect`
 removes the provider entry again (it is marker-bounded — nothing else in the
 user's configuration is touched, and both commands only run when the user
 invokes them). `init` accepts `key=value` overrides: `strong=`, `weak=`,
-`classifier=`, `base_url=`, `key_env=`, `port=`, `profile=`,
-`strong_format=`, `weak_format=`, `min_confidence=`. If `start` cannot find
-the switchyard executable, set it once with `/router bin <path>` or
-export `SWITCHYARD_BIN`.
+`classifier=`, `base_url=`, `key_env=`, `port=`, `route_id=`,
+`base_threshold=`, `threshold_step=`, `session_affinity=`,
+`message_hash_fallback=`, `context_window=`, `max_retries=`,
+`strong_format=`, `weak_format=`. If `start` cannot find the switchyard
+executable, set it once with `/router bin <path>` or export
+`SWITCHYARD_BIN`.
 
 **Per-session env alternative** (no provider entry; the dummy key is fine —
 the router holds the real keys):
@@ -167,27 +181,30 @@ name in the status bar renders NVIDIA green and the footer is live.
 `SWITCHYARD_FOOTER` env overrides):
 
 ```
-row  ⏚ router │ llm-classifier │ 42 req │ 128.4K tok │ $0.43 │ fast 30 · smart 12 │ → kimi-k2.6
-     ⚕ llm-classifier │ 17.9K/272K │ [█░░░░░░░░░] 7% │ 5h 23m │ ⏲ 6s │ ✓ 5h 23m
-bar  ⚕ llm-classifier→kimi-k2.6 │ 17.9K/272K │ [█░░░░░░░░░] 7% │ ⏚ 42req $0.43 │ ⏲ 6s │ ✓ 5h 23m
-min  ⚕ llm-classifier │ 17.9K/272K │ [█░░░░░░░░░] 7% │ 5h 23m │ ⏲ 6s │ ✓ 5h 23m │ ⏚ $0.43
+row  ⏚ router │ 42 req │ 128.4K tok │ weak 30 · strong 12 │ → kimi-k2.6
+     ⚕ router │ 17.9K/272K │ [█░░░░░░░░░] 7% │ 5h 23m │ ⏲ 6s │ ✓ 5h 23m
+bar  ⚕ router→kimi-k2.6 │ 17.9K/272K │ [█░░░░░░░░░] 7% │ ⏚ 42req 128.4Ktok │ ⏲ 6s │ ✓ 5h 23m
+min  ⚕ router │ 17.9K/272K │ [█░░░░░░░░░] 7% │ 5h 23m │ ⏲ 6s │ ✓ 5h 23m │ ⏚ 128.4K tok
 off  (stock bar; model name stays green while routed)
 ```
 
 **Commands.** `/router` — control panel (router, managed process,
-footer, routes, session totals); `/router usage` (alias `/nvusage`) —
-aggregate + per-model usage table and recent routing decisions;
-`/router status` — PASS/FAIL health checklist; `/router reset` —
-reset the router's stats; `/router footer` — cycle footer styles
-(alias `/nvfooter`). `/usage` — the native Hermes usage report gains a
-switchyard section under `nvhermes`.
+footer, routes, session totals); `/router usage` — aggregate + per-model
+usage table and the router's own overhead; `/router status` — PASS/FAIL
+health checklist; `/router reset` — reset the router's stats;
+`/router footer` — cycle footer styles; `/router migrate` — convert a
+pre-1.0 `routes.yaml`. `/usage` — the native Hermes usage report gains a
+switchyard section.
 
 **Raw endpoints** (for scripts): `GET /health` → `{"status":"ok"}`;
-`GET /v1/models` → route ids, entries have `"owned_by": "switchyard"`;
-`GET /v1/routing/stats` → totals + per-model
-`{tier, calls, *_tokens, estimated_cost_usd}`;
-`GET /v1/routing/decisions` → per-request
-`{tier, source, confidence, outcome, served_model, latency_ms, usage}`.
+`GET /v1/models` → route ids, entries carry `"owned_by": "switchyard"`;
+`GET /v1/stats` → `{total_requests, total_errors,
+total_tokens{prompt,completion,cached,cache_creation,reasoning,total},
+models{<id>{calls,tiers[],*_tokens}}, tiers{}, routing_overhead{p50_ms,p99_ms,…},
+routing_fallbacks{}, classifier{}}`; `POST /v1/stats/reset`;
+`GET /metrics` → Prometheus (`switchyard_requests_total`,
+`switchyard_decisions_total{selected_model=…}`, `switchyard_build_info{version=…}`).
+`/v1/routing/stats` and `/v1/routing/decisions` were removed in Switchyard 0.2.0.
 
 ## Caveats & troubleshooting
 
@@ -195,9 +212,12 @@ switchyard section under `nvhermes`.
   it restarts; persist them yourself if you need history.
 - **Streaming responses carry no token usage** at the router; counters and
   cost undercount streamed traffic.
-- `/v1/routing/decisions` exists only under a **deterministic routing
-  profile** on routers that include per-decision telemetry; everything else
-  degrades gracefully without it.
+- Switchyard 0.2.0 exposes **no per-request decision feed** over HTTP. The
+  served-model badge is derived from the `switchyard_decisions_total`
+  Prometheus counter; the response header `x-model-router-selected-model`
+  carries it per request for scripts.
+- The native server **reports no cost**. Cost is omitted from the footer and
+  the usage report rather than displayed as $0.00.
 - **No green model name?** The session's endpoint must itself be the router
   (`/router status` shows the fingerprint check) — use the
   `OPENROUTER_BASE_URL` + `--provider openrouter` launch shown above.

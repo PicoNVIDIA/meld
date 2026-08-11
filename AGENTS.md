@@ -19,6 +19,12 @@ should get to see.
    hermes plugins enable nemo-switchyard
    ```
 
+   If setup reports Switchyard missing or too old, relay its message
+   verbatim — including the
+   `uv tool install --python 3.12 "nemo-switchyard[cli,server]"` line. Do not
+   pip-install it into the Hermes venv; that venv is Python 3.11 and the
+   package requires 3.12+.
+
 3. Hand off with exactly this: **restart hermes** (plugins load at session
    start). A `⏚ router` hint line will appear above the status bar —
    type `/router` and press **Enter on the Quick setup row**. It does
