@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # doctor.sh — PASS/FAIL checks for the nemo-switchyard Hermes integration.
 # Exits 0 when all required checks pass. Router checks run against
-# $SWITCHYARD_URL (default http://127.0.0.1:4000) and are skipped, not failed,
-# when no router is up.
+# $SWITCHYARD_URL (default http://127.0.0.1:4100) and are skipped, not failed,
+# when no router is up. Read-only: it never starts, stops or validates
+# anything.
 set -u
 
 HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
-URL="${SWITCHYARD_URL:-http://127.0.0.1:4000}"
+URL="${SWITCHYARD_URL:-http://127.0.0.1:4100}"
 URL="${URL%/}"; URL="${URL%/v1}"
 fail=0
 
@@ -39,18 +40,43 @@ if curl -fsS -m 2 "$URL/health" 2>/dev/null | grep -q '"ok"'; then
   else
     failf "fingerprint (owned_by: switchyard in $URL/v1/models)"
   fi
-  if curl -fsS -m 2 "$URL/v1/routing/stats" >/dev/null 2>&1; then
-    pass "stats endpoint (/v1/routing/stats)"
+  if curl -fsS -m 2 "$URL/v1/stats" >/dev/null 2>&1; then
+    pass "stats endpoint (/v1/stats)"
   else
-    failf "stats endpoint (/v1/routing/stats)"
+    failf "stats endpoint (/v1/stats)"
   fi
-  if curl -fsS -m 2 "$URL/v1/routing/decisions" >/dev/null 2>&1; then
-    pass "decisions endpoint (/v1/routing/decisions) — optional"
+  if curl -fsS -m 2 "$URL/metrics" 2>/dev/null | grep -q '^switchyard_build_info'; then
+    ver=$(curl -fsS -m 2 "$URL/metrics" | sed -n 's/.*switchyard_build_info{version="\([^"]*\)".*/\1/p' | head -1)
+    pass "prometheus metrics (/metrics) — switchyard ${ver:-?}"
   else
-    info "decisions endpoint unavailable (needs a deterministic routing profile) — optional"
+    info "prometheus metrics unavailable — optional"
   fi
 else
   info "no router at $URL — router checks skipped (set SWITCHYARD_URL or start one)"
+fi
+
+SWDIR="$HERMES_HOME/switchyard"
+if [ -f "$SWDIR/routes.toml" ]; then
+  pass "native config ($SWDIR/routes.toml)"
+elif [ -f "$SWDIR/routes.yaml" ]; then
+  failf "config is still the pre-1.0 routes.yaml — run: /router migrate"
+else
+  info "no router config yet — /router → Quick setup"
+fi
+
+if sy=$(command -v switchyard) && v=$("$sy" --version 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1); then
+  case "$v" in
+    0.0.*|0.1.*) failf "switchyard $v at $sy is too old — need 0.2.0+ (native TOML)";;
+    *) pass "switchyard $v ($sy)";;
+  esac
+else
+  info "switchyard not on PATH — /router bin <path> or export SWITCHYARD_BIN"
+fi
+
+if command -v switchyard-server >/dev/null 2>&1; then
+  info "standalone switchyard-server present — config validation via --dry-run available"
+else
+  info "standalone switchyard-server not installed (optional: cargo install --locked switchyard-server)"
 fi
 
 # telemetry (optional, opt-in)
