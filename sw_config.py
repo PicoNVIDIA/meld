@@ -75,7 +75,12 @@ class ConfigError(ValueError):
 
 
 def parse_kv(raw_args):
-    """'strong=x weak=y port=4200' -> (opts dict, unknown keys list)."""
+    """'strong=x weak=y port=4200' -> (opts dict, unknown keys list).
+
+    Pre-1.0 format names (`anthropic`, `openai`) are accepted and translated;
+    anything else a tier format doesn't allow fails in validate_opts with the
+    list of names the server takes.
+    """
     opts, unknown = dict(DEFAULTS), []
     for tok in (raw_args or "").split():
         if "=" not in tok:
@@ -87,7 +92,7 @@ def parse_kv(raw_args):
             opts[k] = v
         else:
             unknown.append(tok)
-    return opts, unknown
+    return _migrate_opts(opts), unknown
 
 
 def _short(model):
