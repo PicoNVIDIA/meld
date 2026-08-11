@@ -1047,6 +1047,9 @@ def start_router(bin_path, config_path, port, key_env):
     state = router_state()
     if state and state.get("running"):
         return False, f"router already running (pid {state['pid']}, port {state['port']}) — /router stop first"
+    if str(config_path).endswith((".yaml", ".yml")):
+        return False, (f"{config_path} is a pre-1.0 config — the native server reads TOML. "
+                       f"Convert it with /router migrate, then start again")
     child_env = dict(os.environ)
     needed = config_key_envs(config_path) or ([key_env] if key_env else [])
     missing = []
@@ -1176,16 +1179,16 @@ def setup(progress=None):
     # Python 3.12+, the venv is 3.11), so setup detects and instructs — it
     # never pip-installs it.
     bin_path = find_switchyard_bin()
-    ok_bin, ver = switchyard_ok(bin_path) if bin_path else (False, None)
+    ok_bin, sw_ver = switchyard_ok(bin_path) if bin_path else (False, None)
     server_bin = find_server_bin()
     if not ok_bin and not server_bin:
-        log("✗ Switchyard 0.2.0+ not found" + (f" (found {ver} at {bin_path})" if ver else ""))
+        log("✗ Switchyard 0.2.0+ not found" + (f" (found {sw_ver} at {bin_path})" if sw_ver else ""))
         log("  install it in its own tool venv (it needs Python 3.12+, the hermes venv is 3.11):")
         log(f"    {INSTALL_HINT}")
         log("  then point me at it:  /router bin <path-to-switchyard>   (or export SWITCHYARD_BIN)")
         return False, lines
     if ok_bin:
-        log(f"✓ switchyard {ver} at {bin_path}")
+        log(f"✓ switchyard {sw_ver} at {bin_path}")
     host_py = find_python_host(bin_path) if ok_bin else None
     if server_bin:
         log(f"✓ native server binary: {server_bin}")
