@@ -32,7 +32,7 @@ HOST_SCRIPT = Path(__file__).resolve().parent / "sw_host.py"
 # Native TOML (and the servers that read it) landed in Switchyard 0.2.0; the
 # 0.1.x `switchyard serve --routing-profiles <yaml>` path is gone from meld.
 MIN_SWITCHYARD = (0, 2, 0)
-INSTALL_HINT = 'uv tool install --python 3.12 "nemo-switchyard[cli,server]"'
+INSTALL_HINT = 'uv tool install --force --python 3.12 "nemo-switchyard[cli,server]>=0.2,<0.3"'
 
 DEFAULTS = {
     "strong": "aws/anthropic/bedrock-claude-opus-4-8",
@@ -154,6 +154,10 @@ def _toml_float(v, lo=None, hi=None, what="value"):
         f = float(str(v).strip())
     except (TypeError, ValueError):
         raise ConfigError(f"{what} must be a number (got {v!r})")
+    # NaN compares False against every bound, and repr(nan) has no '.' or 'e',
+    # so an unguarded NaN reaches _toml_num and emits the unparseable 'nan.0'.
+    if f != f or f in (float("inf"), float("-inf")):
+        raise ConfigError(f"{what} must be a finite number (got {v!r})")
     if (lo is not None and f < lo) or (hi is not None and f > hi):
         raise ConfigError(f"{what} must be between {lo} and {hi} (got {f})")
     return f
@@ -170,11 +174,18 @@ def _toml_bool(v):
     return "true" if str(v).strip().lower() in ("1", "true", "yes", "on") else "false"
 
 
+# A tier that deliberately sends no auth header. Distinct from "" (which means
+# "inherit the global key env") so a keyless local endpoint survives a rewrite
+# instead of silently acquiring the global key.
+NO_KEY = "-"
+
+
 def _tier_endpoint(opts, tier):
     """(format, base_url, key_env) for one tier — per-tier override, else global."""
+    key_env = opts.get(f"{tier}_key_env") or opts.get("key_env", "")
     return (opts.get(f"{tier}_format") or "",
             opts.get(f"{tier}_base_url") or opts.get("base_url", ""),
-            opts.get(f"{tier}_key_env") or opts.get("key_env", ""))
+            "" if key_env == NO_KEY else key_env)
 
 
 def _clients(opts):
@@ -400,7 +411,9 @@ def read_config_opts(path=None):
         opts[tier] = target.get("id") or opts[tier]
         if client.get("format"):
             opts[f"{tier}_format"] = client["format"]
-        endpoints[tier] = (client.get("base_url") or "", client.get("api_key_env") or "")
+        # api_key_env absent (None) is not the same as inheriting the global —
+        # keep them distinct all the way through the modal split below.
+        endpoints[tier] = (client.get("base_url") or "", client.get("api_key_env"))
         if tier == "strong" and "max_retries" in client:
             opts["max_retries"] = str(client["max_retries"])
     # Global vs per-tier endpoint split, mirroring the writer's "per-tier or
@@ -410,11 +423,12 @@ def read_config_opts(path=None):
     if endpoints:
         pairs = [endpoints[t] for t in TIERS if t in endpoints]
         modal = max(pairs, key=lambda p: (pairs.count(p), -pairs.index(p)))
-        opts["base_url"], opts["key_env"] = modal
+        opts["base_url"], opts["key_env"] = modal[0], modal[1] or ""
         for tier in TIERS:
             base_url, key_env = endpoints.get(tier, modal)
             opts[f"{tier}_base_url"] = "" if base_url == modal[0] else base_url
-            opts[f"{tier}_key_env"] = "" if key_env == modal[1] else key_env
+            opts[f"{tier}_key_env"] = ("" if key_env == modal[1]
+                                       else (key_env or NO_KEY))
     return _migrate_opts(opts)
 
 
@@ -1003,11 +1017,12 @@ def _startup_failure(proc, port, log_offset, timeout=3.0):
     """
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        dead = proc.poll() is not None
+        # Death is authoritative: a healthy port after our child exited means
+        # something else owns it, not that the spawn worked.
+        if proc.poll() is not None:
+            break
         if is_healthy(port):
             return None
-        if dead:
-            break
         time.sleep(0.1)
     try:
         with open(LOG_PATH, "rb") as fh:

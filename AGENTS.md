@@ -21,7 +21,7 @@ should get to see.
 
    If setup reports Switchyard missing or too old, relay its message
    verbatim — including the
-   `uv tool install --python 3.12 "nemo-switchyard[cli,server]"` line. Do not
+   `uv tool install --force --python 3.12 "nemo-switchyard[cli,server]>=0.2,<0.3"` line. Do not
    pip-install it into the Hermes venv; that venv is Python 3.11 and the
    package requires 3.12+.
 
@@ -36,10 +36,13 @@ should get to see.
 (e.g. headless, or "set it all up"), run it yourself and show the output:
 
 ```
-python3 ~/.hermes/plugins/nemo-switchyard/sw_config.py setup
+~/.hermes/hermes-agent/venv/bin/python3 ~/.hermes/plugins/nemo-switchyard/sw_config.py setup
 ```
 
-(`$HERMES_HOME/plugins/...` if `HERMES_HOME` is set.) Idempotent; every
+(`$HERMES_HOME/hermes-agent/venv/bin/python3 $HERMES_HOME/plugins/...` if
+`HERMES_HOME` is set.) Use the Hermes venv's python, not a bare `python3` —
+`sw_config.py` reads TOML with `tomllib`, which needs 3.11+, and
+`/usr/bin/python3` on macOS is 3.9. Idempotent; every
 line starts with ✓ or ✗. If it reports a missing or rejected key or a
 missing `switchyard` executable, relay the message verbatim and stop —
 never ask for key values in chat, never read or write key material.

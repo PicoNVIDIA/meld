@@ -49,7 +49,7 @@ keys stay in environment variables.
 0. Switchyard 0.2.0+ must be installed and on PATH — it is what serves the
    native TOML config. Check with `switchyard --version`. If it is missing or
    older than 0.2.0, tell the user to run
-   `uv tool install --python 3.12 "nemo-switchyard[cli,server]"` and stop —
+   `uv tool install --force --python 3.12 "nemo-switchyard[cli,server]>=0.2,<0.3"` and stop —
    do not install it into the Hermes venv (that venv is Python 3.11; the
    package needs 3.12+).
 
@@ -94,16 +94,21 @@ use defaults" is a valid answer):
 - Register the router as a Hermes provider so routes show in `/model`?
   Default yes. Explain: this adds one marker-bounded entry to their Hermes
   provider list, removable with
-  `python3 <plugin-dir>/sw_config.py disconnect`.
+  `<venv-python> <plugin-dir>/sw_config.py disconnect` (see Phase 3 for
+  which python).
 
 **Phase 3 — one-shot setup** (config → key preflight → router → provider,
 idempotent; streams PASS/FAIL progress and exits non-zero on failure):
 
+Run these with the Hermes venv's python (`$HERMES_HOME/hermes-agent/venv/bin/python3`,
+or `~/.hermes/hermes-agent/venv/bin/python3`) — `sw_config.py` reads TOML with
+`tomllib`, which needs Python 3.11+, and `/usr/bin/python3` on macOS is 3.9.
+
 ```
-python3 <plugin-dir>/sw_config.py migrate      # only if a pre-1.0 config exists
-python3 <plugin-dir>/sw_config.py init strong=<model> weak=<model> \
+<venv-python> <plugin-dir>/sw_config.py migrate      # only if a pre-1.0 config exists
+<venv-python> <plugin-dir>/sw_config.py init strong=<model> weak=<model> \
     base_url=<endpoint> key_env=<VAR> port=<port>   # only if the user customized anything
-python3 <plugin-dir>/sw_config.py setup
+<venv-python> <plugin-dir>/sw_config.py setup
 ```
 
 `migrate` converts an old `routes.yaml` to `routes.toml` and keeps the

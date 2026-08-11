@@ -18,7 +18,7 @@ a catalog model or switch providers and the TUI is completely stock again.
 Switchyard **0.2.0 or newer**, installed in its own Python 3.12+ environment:
 
 ```bash
-uv tool install --python 3.12 "nemo-switchyard[cli,server]"
+uv tool install --force --python 3.12 "nemo-switchyard[cli,server]>=0.2,<0.3"
 ```
 
 It cannot be installed into the Hermes venv, which is Python 3.11. meld finds
