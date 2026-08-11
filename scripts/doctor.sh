@@ -57,7 +57,20 @@ fi
 
 SWDIR="$HERMES_HOME/switchyard"
 if [ -f "$SWDIR/routes.toml" ]; then
-  pass "native config ($SWDIR/routes.toml)"
+  # Existence is not health: an unparseable config passes -f and then the
+  # router refuses to start, so the gate has to actually load it.
+  cfgpy=""
+  for cand in "$HERMES_HOME/hermes-agent/venv/bin/python3" "$(command -v python3 2>/dev/null)"; do
+    [ -x "$cand" ] || continue
+    if "$cand" -c 'import tomllib' 2>/dev/null; then cfgpy="$cand"; break; fi
+  done
+  if [ -z "$cfgpy" ]; then
+    info "native config present, not parsed (no python with tomllib)"
+  elif cfgerr="$("$cfgpy" -c 'import sys,tomllib; tomllib.load(open(sys.argv[1],"rb"))' "$SWDIR/routes.toml" 2>&1)"; then
+    pass "native config ($SWDIR/routes.toml)"
+  else
+    failf "native config is not valid TOML — $(printf '%s' "$cfgerr" | tail -1)"
+  fi
 elif [ -f "$SWDIR/routes.yaml" ]; then
   failf "config is still the pre-1.0 routes.yaml — run: /router migrate"
 else

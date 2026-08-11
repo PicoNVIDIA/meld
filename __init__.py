@@ -165,10 +165,22 @@ def register(ctx):
         ok_bin, ver = sw_config.switchyard_ok(sw_config.find_switchyard_bin())
         check(ok_bin or sw_config.find_server_bin() is not None,
               f"switchyard {ver or 'not found'} (need 0.2.0+ for native TOML)")
-        check(sw_config.CONFIG_PATH.exists(), f"native config at {sw_config.CONFIG_PATH}")
+        # A config that exists but does not parse would otherwise show a green
+        # config row and zero upstream rows — preflight() returns [] for it,
+        # so the loop below never runs and nothing says why.
+        cfg_exists = sw_config.CONFIG_PATH.exists()
+        parse_error = ""
+        if cfg_exists:
+            try:
+                parse_error = sw_config.read_config_opts(
+                    sw_config.CONFIG_PATH).get("_parse_error", "")
+            except Exception as exc:
+                parse_error = f"could not read {sw_config.CONFIG_PATH}: {exc}"
+        check(cfg_exists and not parse_error,
+              parse_error or f"native config at {sw_config.CONFIG_PATH}")
         if sw_config.LEGACY_YAML_PATH.exists():
             check(False, "old routes.yaml present — run /router migrate")
-        if sw_config.CONFIG_PATH.exists():
+        if cfg_exists and not parse_error:
             try:
                 for res in sw_config.preflight():
                     label = f"upstream key ${res['key_env']} at {res['base_url']}"
